@@ -1,0 +1,16 @@
+# Build outputs & binaries
+dist/
+powertuner
+powerbench
+*.o
+*.log
+app.log
+app.log.old
+build.log
+build_status.json
+logs/
+
+# Python / IDE
+__pycache__/
+*.pyc
+.vscode/

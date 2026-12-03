@@ -1,0 +1,8 @@
+{
+  "label": "PowerTuner",
+  "label.ch.lang": "频压功耗调校",
+  "icon": "icon.png",
+  "iconsel": "icon.png",
+  "launch": "launch.sh",
+  "description": "PowerTunerBrick v1.0.0 - Trimui Brick AXP2202 整机功耗续航测试、CPU 降频降压/温控墙调校、USB OTG 限流与 PC 风格悬浮 OSD"
+}
