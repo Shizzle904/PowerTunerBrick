@@ -8,7 +8,7 @@ LOCAL_DIST = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "dist
 REMOTE_APP = "/mnt/SDCARD/Apps/PowerTuner"
 APP_BIN_NAME = "powertuner"
 
-SKIP_FILES = {"app.log", "app.log.old"}
+SKIP_FILES = {"app.log", "app.log.old", "led_config.ini"}
 SKIP_DIRS = {"logs"}
 
 

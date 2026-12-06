@@ -55,14 +55,43 @@ typedef enum {
 } TunePreset;
 
 typedef enum {
-    RGB_MODE_STOCK = 0,
-    RGB_MODE_OFF,
-    RGB_MODE_WHITE,
-    RGB_MODE_RED,
-    RGB_MODE_GREEN,
-    RGB_MODE_BLUE,
+    RGB_MODE_STOCK = 0,     /* 原厂默认 */
+    RGB_MODE_OFF,           /* 关闭 */
+    RGB_MODE_WHITE,         /* 纯白 */
+    RGB_MODE_RED,           /* 纯红 */
+    RGB_MODE_GREEN,         /* 纯绿 */
+    RGB_MODE_BLUE,          /* 纯蓝 */
+    RGB_MODE_MARQUEE,       /* 彩虹跑马 (全LED测试) */
+    RGB_MODE_CHASER,        /* 逐颗巡检 (全LED测试) */
+    RGB_MODE_BAT_SOLID,     /* 电量变色 (全灯) */
+    RGB_MODE_BAT_BAR,       /* 电量进度 (顶条8灯) */
     RGB_MODE_COUNT
 } RgbTestMode;
+
+typedef enum {
+    RGB_SPEED_SLOW = 0,     /* 慢 */
+    RGB_SPEED_NORMAL,       /* 中 */
+    RGB_SPEED_FAST,         /* 快 */
+    RGB_SPEED_COUNT
+} RgbAnimSpeed;
+
+#define BRICK_RGB_LED_COUNT 14
+
+typedef struct {
+    uint8_t  r[BRICK_RGB_LED_COUNT];
+    uint8_t  g[BRICK_RGB_LED_COUNT];
+    uint8_t  b[BRICK_RGB_LED_COUNT];
+    int      hw_enabled;          /* 物理 RGB 是否处于点亮状态 */
+    int      cutoff_active;       /* 是否正处于低电自动熄灭态 */
+    int      yielded_to_ext;      /* 后台是否正自动礼让给外部灯控应用 */
+    char     yielded_app[32];     /* 检测到的外部进程名 (仅供状态展示) */
+    int      chaser_step;         /* -1 非巡检, 0..13 RGB灯珠, 14 电源绿灯, 15 电源红灯 */
+    int      chaser_pass;         /* 0=白, 1=红, 2=绿, 3=蓝 */
+    int      pwr_led_override;    /* 0=未覆写, 1=绿常亮, 2=红常亮, 3=红绿交替 */
+    int      pwr_led_has_5v;      /* 当前是否有 5V 供电可点亮电源键灯 */
+    uint32_t visual_rev;          /* 视图修订号，仅视觉变化时递增 */
+    char     status_text[96];     /* 状态摘要文本 */
+} RgbLiveState;
 
 void platform_init(void);
 void platform_shutdown(void);
@@ -130,12 +159,48 @@ const char *platform_tune_preset_name(TunePreset preset);
 void platform_stress_set_threads(int n);
 int  platform_stress_get_threads(void);
 
-/* RGB LED switch/mode & brightness (0..255) */
-void platform_rgb_set_mode(RgbTestMode mode);
-RgbTestMode platform_rgb_get_mode(void);
-const char *platform_rgb_mode_name(RgbTestMode mode);
-int  platform_rgb_get_brightness(void);
-void platform_rgb_set_brightness(int scale);
+/* RGB LED switch/mode, brightness (0..255), marquee test, battery color/cutoff & zero-whitelist bg yield */
+void         platform_rgb_set_mode(RgbTestMode mode);
+RgbTestMode  platform_rgb_get_mode(void);
+const char  *platform_rgb_mode_name(RgbTestMode mode);
+int          platform_rgb_is_test_mode(RgbTestMode mode);
+int          platform_rgb_get_brightness(void);
+void         platform_rgb_set_brightness(int scale);
+
+int          platform_rgb_get_bat_cutoff(void);
+void         platform_rgb_set_bat_cutoff(int pct);
+int          platform_rgb_get_charge_breath(void);
+void         platform_rgb_set_charge_breath(int enabled);
+RgbAnimSpeed platform_rgb_get_speed(void);
+void         platform_rgb_set_speed(RgbAnimSpeed spd);
+const char  *platform_rgb_speed_name(RgbAnimSpeed spd);
+int          platform_rgb_get_pwrled_sync(void);
+void         platform_rgb_set_pwrled_sync(int enabled);
+int          platform_rgb_get_bg_yield(void);
+void         platform_rgb_set_bg_yield(int enabled);
+
+/* Pure logic helpers (also directly unit-testable) */
+void         platform_rgb_battery_color(int cap_pct, uint8_t *r, uint8_t *g, uint8_t *b);
+void         platform_rgb_compute_bat_bar(int cap_pct, float scale,
+                                          uint8_t out_r[BRICK_RGB_LED_COUNT],
+                                          uint8_t out_g[BRICK_RGB_LED_COUNT],
+                                          uint8_t out_b[BRICK_RGB_LED_COUNT]);
+int          platform_rgb_eval_cutoff(int cur_active, int cutoff_pct,
+                                      int bat_pct, int discharging, RgbTestMode mode);
+void         platform_rgb_format_frame_23(const uint8_t r[BRICK_RGB_LED_COUNT],
+                                          const uint8_t g[BRICK_RGB_LED_COUNT],
+                                          const uint8_t b[BRICK_RGB_LED_COUNT],
+                                          char *out, size_t out_sz);
+const char  *platform_rgb_led_name(int led_idx);
+
+/* Non-blocking periodic driver (call from fg / overlay / bg loops) & live preview snapshot */
+void         platform_rgb_tick(uint32_t now_ms, int bat_pct, int charging,
+                               int discharging, int has_5v_rail, int in_fg);
+void         platform_rgb_get_live_state(RgbLiveState *out);
+
+/* Local INI persistence (./led_config.ini, written atomically only on user edit) */
+void         platform_rgb_config_load(const char *path);
+int          platform_rgb_config_save(const char *path);
 
 /* Monotonic milliseconds */
 uint32_t platform_now_ms(void);

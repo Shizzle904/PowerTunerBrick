@@ -28,6 +28,8 @@ static int        g_pmic_writable = 0;
 static int        g_usbc0_orig_host = 0;
 static int        g_usbc0_modified = 0;
 static ChgLedMode g_chgled_mode = CHGLED_AUTO;
+static int        g_chgled_override_active = 0;
+static ChgLedMode g_chgled_override_mode = CHGLED_AUTO;
 
 /* EMA & slope calibration state (owned by sampler thread) */
 static int      g_ema_init = 0;
@@ -170,26 +172,62 @@ static void trigger_sysfs_read(const char *path) {
     }
 }
 
+static uint8_t chgled_mode_to_reg(ChgLedMode mode) {
+    switch (mode) {
+    case CHGLED_AUTO:      return g_orig_reg70; /* 0x00: 自动 */
+    case CHGLED_GREEN:     return 0x06;         /* Hi-Z -> 互补绿灯常亮 */
+    case CHGLED_RED:       return 0x36;         /* Low  -> 红灯常亮 */
+    case CHGLED_BLINK_1HZ: return 0x16;         /* 1Hz  -> 红绿慢闪 */
+    case CHGLED_BLINK_4HZ: return 0x26;         /* 4Hz  -> 红绿快闪 */
+    case CHGLED_BREATH:    return 0x43;         /* PWM  -> 红绿呼吸 */
+    default:               return g_orig_reg70;
+    }
+}
+
 int pmic_set_chgled(ChgLedMode mode) {
     if (!g_pmic_writable) return -1;
-    uint8_t val = g_orig_reg70;
-    switch (mode) {
-    case CHGLED_AUTO:      val = g_orig_reg70; break; /* 0x00: 自动 */
-    case CHGLED_GREEN:     val = 0x06; break;         /* Hi-Z -> 互补绿灯常亮 */
-    case CHGLED_RED:       val = 0x36; break;         /* Low  -> 红灯常亮 */
-    case CHGLED_BLINK_1HZ: val = 0x16; break;         /* 1Hz  -> 红绿慢闪 */
-    case CHGLED_BLINK_4HZ: val = 0x26; break;         /* 4Hz  -> 红绿快闪 */
-    case CHGLED_BREATH:    val = 0x43; break;         /* PWM  -> 红绿呼吸 */
-    default:               val = g_orig_reg70; mode = CHGLED_AUTO; break;
-    }
+    if (mode < 0 || mode >= CHGLED_COUNT) mode = CHGLED_AUTO;
+    uint8_t val = chgled_mode_to_reg(mode);
     int rc = pmic_write_reg(AXP2202_REG_CHGLED, val);
     if (rc == 0) {
         g_chgled_mode = mode;
+        g_chgled_override_active = 0;
         pthread_mutex_lock(&g_mu);
         g_tel.reg_70 = val;
         pthread_mutex_unlock(&g_mu);
     }
     return rc;
+}
+
+int pmic_chgled_set_override(int active, ChgLedMode temp_mode) {
+    if (!g_pmic_writable) return -1;
+    if (active) {
+        if (temp_mode < 0 || temp_mode >= CHGLED_COUNT) temp_mode = CHGLED_AUTO;
+        if (g_chgled_override_active && g_chgled_override_mode == temp_mode) {
+            return 0;
+        }
+        uint8_t val = chgled_mode_to_reg(temp_mode);
+        int rc = pmic_write_reg(AXP2202_REG_CHGLED, val);
+        if (rc == 0) {
+            g_chgled_override_active = 1;
+            g_chgled_override_mode = temp_mode;
+            pthread_mutex_lock(&g_mu);
+            g_tel.reg_70 = val;
+            pthread_mutex_unlock(&g_mu);
+        }
+        return rc;
+    } else {
+        if (!g_chgled_override_active) return 0;
+        uint8_t val = chgled_mode_to_reg(g_chgled_mode);
+        int rc = pmic_write_reg(AXP2202_REG_CHGLED, val);
+        g_chgled_override_active = 0;
+        if (rc == 0) {
+            pthread_mutex_lock(&g_mu);
+            g_tel.reg_70 = val;
+            pthread_mutex_unlock(&g_mu);
+        }
+        return rc;
+    }
 }
 
 ChgLedMode pmic_get_chgled_mode(void) {

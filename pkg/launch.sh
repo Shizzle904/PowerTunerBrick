@@ -76,6 +76,17 @@ if [ ! -f "$PIDF" ] || ! kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then
         echo "1e 94" > "$REGMAP" 2>/dev/null || true
         echo "70 00" > "$REGMAP" 2>/dev/null || true
     fi
+    # 兜底恢复被暂停的 led_daemon.sh 与 RGB 哨兵/使能节点
+    if [ -f "/tmp/powertuner_led_stopped_pids" ]; then
+        while read -r lpid; do
+            [ -n "$lpid" ] && kill -CONT "$lpid" 2>/dev/null || true
+        done < "/tmp/powertuner_led_stopped_pids"
+        rm -f "/tmp/powertuner_led_stopped_pids"
+    fi
+    echo 0 > /sys/class/led_anim/effect_duration_l 2>/dev/null || true
+    echo 1 > /sys/class/led_anim/enable 2>/dev/null || true
+    echo 1 > /sys/class/led_anim/effect_enable 2>/dev/null || true
+    killall -CONT led_daemon.sh 2>/dev/null || true
     rm -f /tmp/powertuner_keep_otg "$PIDF" "$CTL" /tmp/pt_osd_*.png
 fi
 

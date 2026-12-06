@@ -117,6 +117,7 @@ int  pmic_write_reg(uint8_t reg, uint8_t val);
 int         pmic_set_chgled(ChgLedMode mode);
 ChgLedMode  pmic_get_chgled_mode(void);
 const char *pmic_chgled_mode_name(ChgLedMode mode);
+int         pmic_chgled_set_override(int active, ChgLedMode temp_mode);
 
 int  pmic_set_otg_limit(OtgLimitLevel lvl);
 int  pmic_otg_limit_ma(uint8_t reg1e);

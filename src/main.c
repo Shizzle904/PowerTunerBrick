@@ -26,6 +26,7 @@
 enum {
     TAB_OVERVIEW = 0,
     TAB_TUNING,
+    TAB_LED,
     TAB_OSD,
     TAB_USB,
     TAB_COUNT
@@ -58,6 +59,7 @@ typedef struct {
     int            hist_head;
     int            hist_count;
     uint32_t       last_seq;
+    uint32_t       last_rgb_rev;
 
     BaselineSnap   base;
 
@@ -152,6 +154,23 @@ static void capture_baseline(AppState *app) {
     set_toast(app, msg, 2500);
 }
 
+static void step_rgb_driver(AppState *app, int in_fg) {
+    const PowerTelemetry *t = &app->tel;
+    int has_5v = (t->usb_online || t->charging ||
+                  ((t->reg_19 & 0x10u) && (t->reg_13 & 0x01u)) ||
+                  (t->usbc0_vmid_en && t->usbc0_drivevbus_en));
+    platform_rgb_tick(platform_now_ms(), t->capacity, t->charging,
+                      t->discharging, has_5v, in_fg);
+    RgbLiveState st;
+    platform_rgb_get_live_state(&st);
+    if (st.visual_rev != app->last_rgb_rev) {
+        app->last_rgb_rev = st.visual_rev;
+        if (in_fg && app->tab == TAB_LED) {
+            app->dirty = 1;
+        }
+    }
+}
+
 static void toggle_csv_logging(AppState *app) {
     if (pmic_csv_is_active()) {
         pmic_csv_stop();
@@ -179,16 +198,16 @@ static void draw_top_bar(SDL_Renderer *ren, const UiFonts *f, const AppState *ap
     int fh_lg = TTF_FontHeight(f->lg);
     ui_draw_text(ren, f->lg, 20, cy - fh_lg / 2, "PowerTuner", COL_TEXT);
 
-    static const char *TABS[TAB_COUNT] = { "总览", "频压", "OSD与灯", "USB与灯" };
-    int tx = 186;
+    static const char *TABS[TAB_COUNT] = { "总览", "频压", "灯光", "OSD", "USB" };
+    int tx = 184;
     ui_draw_text(ren, f->sm, tx, cy - TTF_FontHeight(f->sm) / 2, "L1", COL_SUB);
-    tx += 30;
+    tx += 28;
     for (int i = 0; i < TAB_COUNT; i++) {
         int pw = 0;
         SDL_Color bg = (app->tab == i) ? COL_ACCENT : COL_CARD2;
         SDL_Color fg = (app->tab == i) ? COL_TEXT : COL_SUB;
-        ui_draw_pill(ren, f->md, tx, cy, 14, TABS[i], bg, fg, &pw);
-        tx += pw + 10;
+        ui_draw_pill(ren, f->md, tx, cy, 12, TABS[i], bg, fg, &pw);
+        tx += pw + 8;
     }
     ui_draw_text(ren, f->sm, tx, cy - TTF_FontHeight(f->sm) / 2, "R1", COL_SUB);
 
@@ -226,6 +245,8 @@ static void draw_footer(SDL_Renderer *ren, const UiFonts *f, const AppState *app
     const char *hint = "START 后台   X 基准   Y 录CSV   SELECT 息屏   B 退出";
     if (app->tab == TAB_TUNING) {
         hint = "上下选  左右/A调   X 锁基准   START 后台   B 退出(复原默认)";
+    } else if (app->tab == TAB_LED) {
+        hint = "上下选  左右/A调 (自动存配置)   X 锁基准   START 后台   B 退出";
     } else if (app->tab == TAB_OSD) {
         hint = "上下选  左右/A调   START 后台   L2 重置   B 退出";
     } else if (app->tab == TAB_USB) {
@@ -456,20 +477,250 @@ static void draw_tab_tuning(SDL_Renderer *ren, const UiFonts *f, const AppState 
     }
 }
 
-/* ---------------- Tab 2: RGB LED, Backlight & OSD Presets ---------------- */
+/* ---------------- Tab 2: Dedicated All-LED Marquee Test & Battery LED ---------------- */
 
-#define OSD_ITEM_COUNT 7
+#define LED_ITEM_COUNT 8
+
+static void draw_led_dot(SDL_Renderer *ren, const UiFonts *f,
+                         int x, int y, int w, int h,
+                         uint8_t r, uint8_t g, uint8_t b,
+                         int active_focus, const char *lbl) {
+    int is_lit = (r > 4 || g > 4 || b > 4);
+    SDL_Color fill = is_lit ? (SDL_Color){ r, g, b, 255 } : (SDL_Color){ 24, 30, 40, 255 };
+    SDL_Color bd   = active_focus ? COL_TEXT : (is_lit ? COL_CYAN : COL_BORDER);
+    ui_fill_rect(ren, x, y, w, h, fill);
+    ui_draw_rect(ren, x, y, w, h, bd);
+    if (active_focus) {
+        ui_draw_rect(ren, x - 1, y - 1, w + 2, h + 2, COL_TEXT);
+    }
+    if (lbl && lbl[0]) {
+        int luma = ((int)r * 299 + (int)g * 587 + (int)b * 114) / 1000;
+        SDL_Color tc = (is_lit && luma > 135) ? (SDL_Color){ 12, 16, 22, 255 } : COL_TEXT;
+        ui_draw_text_centered(ren, f->sm, x + w / 2, y + h / 2, lbl, tc);
+    }
+}
+
+static void draw_tab_led(SDL_Renderer *ren, const UiFonts *f, const AppState *app) {
+    const PowerTelemetry *t = &app->tel;
+    RgbLiveState st;
+    platform_rgb_get_live_state(&st);
+    char buf[128];
+
+    /* Left Card: 8 LED Controls (x=20, w=540, y=78, h=626) */
+    ui_draw_card(ren, 20, 78, 540, 626, COL_CARD, COL_BORDER);
+    ui_draw_text(ren, f->lg, 36, 90, "全 LED 跑马测试与电量灯控", COL_TEXT);
+    ui_draw_text(ren, f->sm, 36, 124, "偏好自动存 led_config.ini (退出硬件复原)", COL_SUB);
+
+    const char *labels[LED_ITEM_COUNT] = {
+        "RGB 模式",
+        "RGB 亮度",
+        "低电自动熄灭",
+        "充电呼吸提示",
+        "后台灯控礼让",
+        "跑马灯速度",
+        "跑马联动电源灯",
+        "电源键红绿灯"
+    };
+    char vals[LED_ITEM_COUNT][64];
+
+    RgbTestMode rm = platform_rgb_get_mode();
+    snprintf(vals[0], sizeof(vals[0]), "%s", platform_rgb_mode_name(rm));
+
+    int rgb_br = platform_rgb_get_brightness();
+    snprintf(vals[1], sizeof(vals[1]), "%d (%d%%)", rgb_br, (rgb_br * 100 + 127) / 255);
+
+    int cutoff = platform_rgb_get_bat_cutoff();
+    if (cutoff <= 0) snprintf(vals[2], sizeof(vals[2]), "关");
+    else             snprintf(vals[2], sizeof(vals[2]), "<= %d%%", cutoff);
+
+    int chg_br = platform_rgb_get_charge_breath();
+    snprintf(vals[3], sizeof(vals[3]), "%s", chg_br ? "开" : "关");
+
+    int bg_y = platform_rgb_get_bg_yield();
+    snprintf(vals[4], sizeof(vals[4]), "%s", bg_y ? "自动礼让" : "强制接管");
+
+    RgbAnimSpeed spd = platform_rgb_get_speed();
+    snprintf(vals[5], sizeof(vals[5]), "%s", platform_rgb_speed_name(spd));
+
+    int psync = platform_rgb_get_pwrled_sync();
+    snprintf(vals[6], sizeof(vals[6]), "%s", psync ? "开" : "关");
+
+    ChgLedMode lm = pmic_get_chgled_mode();
+    snprintf(vals[7], sizeof(vals[7]), "%s", pmic_chgled_mode_name(lm));
+
+    int iy = 158;
+    for (int i = 0; i < LED_ITEM_COUNT; i++) {
+        int sel = (app->sel[TAB_LED] == i);
+        ui_draw_card(ren, 34, iy, 512, 56,
+                     sel ? COL_SEL_BG : COL_CARD2,
+                     sel ? COL_CYAN : COL_BORDER);
+        ui_draw_text(ren, f->md, 48, iy + 15, labels[i], sel ? COL_TEXT : COL_SUB);
+        SDL_Color vc = COL_TEXT;
+        if (i == 0) {
+            if (rm == RGB_MODE_OFF) vc = COL_SUB;
+            else if (platform_rgb_is_test_mode(rm)) vc = COL_CYAN;
+            else if (rm == RGB_MODE_BAT_SOLID || rm == RGB_MODE_BAT_BAR) vc = COL_GREEN;
+        } else if (i == 1) {
+            vc = (rgb_br == 0) ? COL_SUB : COL_AMBER;
+        } else if (i == 2) {
+            vc = (cutoff > 0) ? (st.cutoff_active ? COL_RED : COL_AMBER) : COL_SUB;
+        } else if (i == 3) {
+            vc = chg_br ? COL_GREEN : COL_SUB;
+        } else if (i == 4) {
+            vc = bg_y ? COL_GREEN : COL_AMBER;
+        } else if (i == 5) {
+            vc = COL_CYAN;
+        } else if (i == 6) {
+            vc = psync ? COL_GREEN : COL_SUB;
+        } else if (i == 7) {
+            vc = (lm == CHGLED_RED) ? COL_RED
+               : ((lm == CHGLED_GREEN) ? COL_GREEN
+               : ((lm == CHGLED_AUTO) ? COL_TEXT : COL_CYAN));
+        }
+        ui_draw_text_right(ren, f->md, 532, iy + 15, vals[i], vc);
+        iy += 65;
+    }
+
+    /* Right Top Card: Live 14-RGB + Power-Key LED Map (x=576, w=428, y=78, h=340) */
+    ui_draw_card(ren, 576, 78, 428, 340, COL_CARD,
+                 st.cutoff_active ? COL_RED : (platform_rgb_is_test_mode(rm) ? COL_CYAN : COL_BORDER));
+    ui_draw_text(ren, f->md, 594, 90, "全 LED 实时示意图 (14 RGB + 电源灯)", COL_TEXT);
+
+    /* Trimui Brick chassis schematic (x=594, y=126, w=392, h=202) */
+    ui_draw_card(ren, 594, 126, 392, 202, COL_BG, COL_BORDER);
+
+    /* Top bar: 8 physical LEDs #0..#7 */
+    for (int i = 0; i < 8; i++) {
+        char num[4];
+        snprintf(num, sizeof(num), "%d", i + 1);
+        int lx = 618 + i * 44;
+        draw_led_dot(ren, f, lx, 138, 36, 26,
+                     st.r[i], st.g[i], st.b[i], (st.chaser_step == i), num);
+    }
+
+    /* Left shoulders: L1 (#10), L2 (#11) */
+    draw_led_dot(ren, f, 608, 182, 54, 28,
+                 st.r[10], st.g[10], st.b[10], (st.chaser_step == 10), "L1");
+    draw_led_dot(ren, f, 608, 222, 54, 28,
+                 st.r[11], st.g[11], st.b[11], (st.chaser_step == 11), "L2");
+
+    /* Right shoulders: R1 (#12), R2 (#13) */
+    draw_led_dot(ren, f, 918, 182, 54, 28,
+                 st.r[12], st.g[12], st.b[12], (st.chaser_step == 12), "R1");
+    draw_led_dot(ren, f, 918, 222, 54, 28,
+                 st.r[13], st.g[13], st.b[13], (st.chaser_step == 13), "R2");
+
+    /* Inner screen mock */
+    ui_draw_card(ren, 678, 180, 224, 90, COL_CARD2, COL_BORDER);
+    ui_draw_text_centered(ren, f->sm, 790, 212, "Trimui Brick", COL_TEXT);
+    ui_draw_text_centered(ren, f->sm, 790, 242,
+                          st.cutoff_active ? "低电熄灭中"
+                          : (st.hw_enabled ? platform_rgb_mode_name(rm) : "已关闭"),
+                          st.cutoff_active ? COL_RED : (st.hw_enabled ? COL_CYAN : COL_SUB));
+
+    /* Front Fn keys: F1 (#9) left, F2 (#8) right */
+    draw_led_dot(ren, f, 718, 284, 58, 28,
+                 st.r[9], st.g[9], st.b[9], (st.chaser_step == 9), "F1");
+    draw_led_dot(ren, f, 804, 284, 58, 28,
+                 st.r[8], st.g[8], st.b[8], (st.chaser_step == 8), "F2");
+
+    /* Side Power-Key Dual-Color LED indicator */
+    uint8_t pr = 0, pg = 0, pb = 0;
+    if (st.pwr_led_has_5v) {
+        if (st.pwr_led_override == 1) {
+            pg = 230;
+        } else if (st.pwr_led_override == 2) {
+            pr = 245;
+        } else if (st.pwr_led_override == 3) {
+            if (((platform_now_ms() / 400u) & 1u) == 0) { pr = 245; }
+            else                                        { pg = 230; }
+        } else if (lm == CHGLED_GREEN) {
+            pg = 230;
+        } else if (lm == CHGLED_RED) {
+            pr = 245;
+        } else if (lm == CHGLED_BLINK_1HZ || lm == CHGLED_BLINK_4HZ || lm == CHGLED_BREATH) {
+            if (((platform_now_ms() / 450u) & 1u) == 0) { pr = 245; }
+            else                                        { pg = 230; }
+        } else {
+            /* Auto 0x00: charging red, full/OTG green */
+            if (t->charging && t->capacity < 100) pr = 245;
+            else                                  pg = 230;
+        }
+    }
+    int pwr_focus = (st.chaser_step == 14 || st.chaser_step == 15);
+    draw_led_dot(ren, f, 912, 278, 64, 34, pr, pg, pb, pwr_focus, "PWR");
+
+    /* Status & 5V info below schematic */
+    SDL_Color st_col = st.cutoff_active ? COL_RED
+                     : (st.yielded_to_ext ? COL_AMBER
+                     : (platform_rgb_is_test_mode(rm) ? COL_CYAN : COL_GREEN));
+    ui_draw_text(ren, f->sm, 594, 342, st.status_text, st_col);
+    ui_draw_text(ren, f->sm, 594, 376,
+                 st.pwr_led_has_5v
+                 ? "电源键灯: 5V 供电正常 (可联动测试)"
+                 : "电源键灯: 断 5V 熄灭 (插电或开OTG可测)",
+                 st.pwr_led_has_5v ? COL_GREEN : COL_SUB);
+
+    /* Right Bottom Card: Battery Color Legend + Cutoff Marker & Live Power (x=576, w=428, y=434, h=270) */
+    ui_draw_card(ren, 576, 434, 428, 270, COL_CARD, COL_BORDER);
+    ui_draw_text(ren, f->md, 594, 446, "电量变色色带 & 熄灭阈值", COL_TEXT);
+
+    int gx = 594, gy = 488, gw = 392, gh = 26;
+    for (int s = 0; s < 49; s++) {
+        int pct = (s * 100 + 24) / 48;
+        uint8_t cr = 0, cg = 0, cb = 0;
+        platform_rgb_battery_color(pct, &cr, &cg, &cb);
+        ui_fill_rect(ren, gx + s * 8, gy, 8, gh, (SDL_Color){ cr, cg, cb, 255 });
+    }
+    ui_draw_rect(ren, gx, gy, gw, gh, COL_BORDER);
+
+    /* Cutoff threshold marker */
+    if (cutoff > 0) {
+        int cx = gx + (gw * cutoff) / 100;
+        ui_fill_rect(ren, cx - 1, gy - 6, 3, gh + 12, COL_RED);
+    }
+    /* Current battery percentage marker */
+    int cap_clamped = t->capacity < 0 ? 0 : (t->capacity > 100 ? 100 : t->capacity);
+    int bx = gx + (gw * cap_clamped) / 100;
+    ui_fill_rect(ren, bx - 2, gy - 8, 4, gh + 16, COL_TEXT);
+
+    snprintf(buf, sizeof(buf), "0%%   当前 %d%%   %s   100%%",
+             cap_clamped, cutoff > 0 ? "红线:熄灭点" : "熄灭:关");
+    ui_draw_text(ren, f->sm, 594, 526, buf, COL_SUB);
+
+    SDL_SetRenderDrawColor(ren, COL_BORDER.r, COL_BORDER.g, COL_BORDER.b, 255);
+    SDL_RenderDrawLine(ren, 594, 564, 986, 564);
+
+    snprintf(buf, sizeof(buf), "实时功耗 %.2f W (%.0f mA)",
+             t->ema_power_mw / 1000.0f, t->ema_current_ma);
+    ui_draw_text(ren, f->md, 594, 578, buf, COL_CYAN);
+
+    if (app->base.valid) {
+        float dp = t->ema_power_mw - app->base.pwr_mw;
+        float di = t->ema_current_ma - app->base.curr_ma;
+        snprintf(buf, sizeof(buf), "差值: %+.0f mW (%+.0f mA)", dp, di);
+        ui_draw_text(ren, f->sm, 594, 616, buf,
+                     dp > 40 ? COL_RED : (dp < -40 ? COL_GREEN : COL_TEXT));
+    } else {
+        ui_draw_text(ren, f->sm, 594, 616, "按 X 锁基准，可直读开灯/跑马/灭灯耗电差", COL_SUB);
+    }
+    ui_draw_text(ren, f->sm, 594, 656,
+                 "后台自动礼让外部灯控，覆盖桌面与默认灯效", COL_SUB);
+}
+
+/* ---------------- Tab 3: Backlight & OSD Presets ---------------- */
+
+#define OSD_ITEM_COUNT 5
 
 static void draw_tab_osd(SDL_Renderer *ren, const UiFonts *f, const AppState *app) {
     const PowerTelemetry *t = &app->tel;
     char buf[128];
 
     ui_draw_card(ren, 20, 78, 566, 626, COL_CARD, COL_BORDER);
-    ui_draw_text(ren, f->lg, 36, 94, "灯光与悬浮 OSD", COL_TEXT);
+    ui_draw_text(ren, f->lg, 36, 94, "背光与悬浮 OSD", COL_TEXT);
+    ui_draw_text(ren, f->sm, 36, 128, "RGB 与电源键灯效已独立至「灯光」标签页", COL_SUB);
 
     const char *labels[OSD_ITEM_COUNT] = {
-        "RGB 灯光",
-        "RGB 亮度",
         "屏幕背光",
         "悬浮 OSD",
         "OSD 预设",
@@ -478,36 +729,26 @@ static void draw_tab_osd(SDL_Renderer *ren, const UiFonts *f, const AppState *ap
     };
     char vals[OSD_ITEM_COUNT][64];
 
-    snprintf(vals[0], sizeof(vals[0]), "%s", platform_rgb_mode_name(platform_rgb_get_mode()));
-
-    int rgb_br = platform_rgb_get_brightness();
-    snprintf(vals[1], sizeof(vals[1]), "%d (%d%%)", rgb_br, (rgb_br * 100 + 127) / 255);
-
     int bl = platform_get_target_brightness();
-    snprintf(vals[2], sizeof(vals[2]), "%d (%d%%)", bl, (bl * 100 + 127) / 255);
+    snprintf(vals[0], sizeof(vals[0]), "%d (%d%%)", bl, (bl * 100 + 127) / 255);
 
-    snprintf(vals[3], sizeof(vals[3]), "%s", app->osd_enabled ? "开" : "关");
-    snprintf(vals[4], sizeof(vals[4]), "%s", osd_preset_name(app->osd_preset));
-    snprintf(vals[5], sizeof(vals[5]), "%s", osd_alpha_name(app->osd_alpha));
-    snprintf(vals[6], sizeof(vals[6]), "%s", osd_corner_name(app->osd_corner));
+    snprintf(vals[1], sizeof(vals[1]), "%s", app->osd_enabled ? "开" : "关");
+    snprintf(vals[2], sizeof(vals[2]), "%s", osd_preset_name(app->osd_preset));
+    snprintf(vals[3], sizeof(vals[3]), "%s", osd_alpha_name(app->osd_alpha));
+    snprintf(vals[4], sizeof(vals[4]), "%s", osd_corner_name(app->osd_corner));
 
-    int iy = 152;
+    int iy = 176;
     for (int i = 0; i < OSD_ITEM_COUNT; i++) {
         int sel = (app->sel[TAB_OSD] == i);
-        ui_draw_card(ren, 34, iy, 538, 62,
+        ui_draw_card(ren, 34, iy, 538, 76,
                      sel ? COL_SEL_BG : COL_CARD2,
                      sel ? COL_CYAN : COL_BORDER);
-        ui_draw_text(ren, f->md, 50, iy + 18, labels[i], sel ? COL_TEXT : COL_SUB);
+        ui_draw_text(ren, f->md, 50, iy + 24, labels[i], sel ? COL_TEXT : COL_SUB);
         SDL_Color vc = COL_TEXT;
-        if (i == 0) {
-            RgbTestMode m = platform_rgb_get_mode();
-            vc = (m == RGB_MODE_OFF) ? COL_SUB : (m == RGB_MODE_STOCK ? COL_TEXT : COL_GREEN);
-        }
-        if (i == 1) vc = (rgb_br == 0) ? COL_SUB : COL_AMBER;
-        if (i == 3) vc = app->osd_enabled ? COL_GREEN : COL_SUB;
-        if (i >= 4) vc = COL_GREEN;
-        ui_draw_text_right(ren, f->md, 554, iy + 18, vals[i], vc);
-        iy += 74;
+        if (i == 1) vc = app->osd_enabled ? COL_GREEN : COL_SUB;
+        if (i >= 2) vc = COL_GREEN;
+        ui_draw_text_right(ren, f->md, 554, iy + 24, vals[i], vc);
+        iy += 96;
     }
 
     /* Right Top Card: Live Power (x=602, w=402, y=78, h=284) */
@@ -716,17 +957,31 @@ static void adjust_tuning_item(AppState *app, int delta) {
     app->dirty = 1;
 }
 
-static void adjust_osd_item(AppState *app, int delta) {
-    static const int BL_STEPS[8]  = { 2, 16, 32, 64, 96, 128, 192, 255 };
+static int cycle_cutoff_preset(int cur_pct, int delta) {
+    static const int PRESETS[6] = { 0, 10, 15, 20, 30, 50 };
+    int pos = 0;
+    for (int i = 0; i < 6; i++) {
+        if (cur_pct <= PRESETS[i]) { pos = i; break; }
+        pos = i;
+    }
+    pos = (pos + delta + 6) % 6;
+    return PRESETS[pos];
+}
+
+static void adjust_led_item(AppState *app, int delta) {
     static const int RGB_STEPS[8] = { 0, 16, 32, 64, 96, 128, 192, 255 };
-    int idx = app->sel[TAB_OSD];
+    int idx = app->sel[TAB_LED];
+    int save_cfg = 0;
 
     if (idx == 0) {
         int m = ((int)platform_rgb_get_mode() + delta + RGB_MODE_COUNT) % RGB_MODE_COUNT;
         platform_rgb_set_mode((RgbTestMode)m);
-        char msg[96];
-        snprintf(msg, sizeof(msg), "RGB 灯光: %s", platform_rgb_mode_name((RgbTestMode)m));
-        set_toast(app, msg, 1500);
+        if (!platform_rgb_is_test_mode((RgbTestMode)m)) save_cfg = 1;
+        char msg[112];
+        snprintf(msg, sizeof(msg), "RGB 模式: %s%s",
+                 platform_rgb_mode_name((RgbTestMode)m),
+                 platform_rgb_is_test_mode((RgbTestMode)m) ? " (测试模式不覆盖默认)" : "");
+        set_toast(app, msg, 1800);
     } else if (idx == 1) {
         int cur = platform_rgb_get_brightness();
         int pos = 0;
@@ -738,10 +993,65 @@ static void adjust_osd_item(AppState *app, int delta) {
         if (pos < 0) pos = 0;
         if (pos > 7) pos = 7;
         platform_rgb_set_brightness(RGB_STEPS[pos]);
+        save_cfg = 1;
         char msg[64];
         snprintf(msg, sizeof(msg), "RGB 亮度: %d", RGB_STEPS[pos]);
         set_toast(app, msg, 1300);
     } else if (idx == 2) {
+        int next = cycle_cutoff_preset(platform_rgb_get_bat_cutoff(), delta);
+        platform_rgb_set_bat_cutoff(next);
+        save_cfg = 1;
+        char msg[96];
+        if (next <= 0) snprintf(msg, sizeof(msg), "低电自动熄灭 LED: 关闭");
+        else           snprintf(msg, sizeof(msg), "低电自动熄灭 LED: <= %d%% (放电熄灭，充电恢复)", next);
+        set_toast(app, msg, 2000);
+    } else if (idx == 3) {
+        int next = !platform_rgb_get_charge_breath();
+        platform_rgb_set_charge_breath(next);
+        save_cfg = 1;
+        set_toast(app, next ? "电量模式充电呼吸提示: 开" : "电量模式充电呼吸提示: 关", 1500);
+    } else if (idx == 4) {
+        int next = !platform_rgb_get_bg_yield();
+        platform_rgb_set_bg_yield(next);
+        save_cfg = 1;
+        set_toast(app, next
+                  ? "后台灯控: 自动礼让外部覆写 (覆盖桌面/默认)"
+                  : "后台灯控: 强制接管 (忽略外部覆写)", 2000);
+    } else if (idx == 5) {
+        int next = ((int)platform_rgb_get_speed() + delta + RGB_SPEED_COUNT) % RGB_SPEED_COUNT;
+        platform_rgb_set_speed((RgbAnimSpeed)next);
+        save_cfg = 1;
+        char msg[64];
+        snprintf(msg, sizeof(msg), "跑马灯速度: %s", platform_rgb_speed_name((RgbAnimSpeed)next));
+        set_toast(app, msg, 1400);
+    } else if (idx == 6) {
+        int next = !platform_rgb_get_pwrled_sync();
+        platform_rgb_set_pwrled_sync(next);
+        save_cfg = 1;
+        set_toast(app, next ? "跑马/巡检联动电源键灯: 开 (需5V)" : "跑马/巡检联动电源键灯: 关", 1800);
+    } else if (idx == 7) {
+        int next = ((int)pmic_get_chgled_mode() + delta + CHGLED_COUNT) % CHGLED_COUNT;
+        if (pmic_set_chgled((ChgLedMode)next) == 0) {
+            pmic_read_reg(AXP2202_REG_CHGLED, &app->tel.reg_70);
+            char msg[96];
+            snprintf(msg, sizeof(msg), "电源键红绿灯: %s", pmic_chgled_mode_name((ChgLedMode)next));
+            set_toast(app, msg, 1800);
+        } else {
+            set_toast(app, "写入 REG 0x70 失败", 1800);
+        }
+    }
+
+    if (save_cfg) {
+        platform_rgb_config_save(NULL);
+    }
+    app->dirty = 1;
+}
+
+static void adjust_osd_item(AppState *app, int delta) {
+    static const int BL_STEPS[8] = { 2, 16, 32, 64, 96, 128, 192, 255 };
+    int idx = app->sel[TAB_OSD];
+
+    if (idx == 0) {
         int cur = platform_get_target_brightness();
         int pos = 5;
         for (int i = 0; i < 8; i++) {
@@ -756,20 +1066,20 @@ static void adjust_osd_item(AppState *app, int delta) {
         char msg[64];
         snprintf(msg, sizeof(msg), "屏幕背光: %d", BL_STEPS[pos]);
         set_toast(app, msg, 1300);
-    } else if (idx == 3) {
+    } else if (idx == 1) {
         app->osd_enabled = !app->osd_enabled;
         set_toast(app, app->osd_enabled ? "悬浮 OSD: 开" : "悬浮 OSD: 关", 1500);
-    } else if (idx == 4) {
+    } else if (idx == 2) {
         app->osd_preset = (OsdPreset)(((int)app->osd_preset + delta + OSD_PRESET_COUNT) % OSD_PRESET_COUNT);
         char msg[96];
         snprintf(msg, sizeof(msg), "OSD 预设: %s", osd_preset_name(app->osd_preset));
         set_toast(app, msg, 1600);
-    } else if (idx == 5) {
+    } else if (idx == 3) {
         app->osd_alpha = (OsdAlphaLevel)(((int)app->osd_alpha + delta + OSD_ALPHA_COUNT) % OSD_ALPHA_COUNT);
         char msg[96];
         snprintf(msg, sizeof(msg), "OSD 透明: %s", osd_alpha_name(app->osd_alpha));
         set_toast(app, msg, 1500);
-    } else if (idx == 6) {
+    } else if (idx == 4) {
         app->osd_corner = (OsdCorner)(((int)app->osd_corner + delta + OSD_CORNER_COUNT) % OSD_CORNER_COUNT);
         char msg[96];
         snprintf(msg, sizeof(msg), "OSD 位置: %s", osd_corner_name(app->osd_corner));
@@ -822,6 +1132,7 @@ static void handle_fg_button(AppState *app, SDL_Renderer *ren, int btn) {
         int step = (btn == BT_DOWN) ? 1 : -1;
         int lim = 0;
         if (app->tab == TAB_TUNING) lim = TUNING_ITEM_COUNT;
+        if (app->tab == TAB_LED)    lim = LED_ITEM_COUNT;
         if (app->tab == TAB_OSD)    lim = OSD_ITEM_COUNT;
         if (app->tab == TAB_USB)    lim = USB_ITEM_COUNT;
         if (lim > 0) {
@@ -835,6 +1146,8 @@ static void handle_fg_button(AppState *app, SDL_Renderer *ren, int btn) {
         int delta = (btn == BT_RIGHT) ? 1 : -1;
         if (app->tab == TAB_TUNING) {
             adjust_tuning_item(app, delta);
+        } else if (app->tab == TAB_LED) {
+            adjust_led_item(app, delta);
         } else if (app->tab == TAB_OSD) {
             adjust_osd_item(app, delta);
         } else if (app->tab == TAB_USB && app->sel[TAB_USB] == 1) {
@@ -853,6 +1166,8 @@ static void handle_fg_button(AppState *app, SDL_Renderer *ren, int btn) {
     case BT_A:
         if (app->tab == TAB_TUNING) {
             adjust_tuning_item(app, 1);
+        } else if (app->tab == TAB_LED) {
+            adjust_led_item(app, 1);
         } else if (app->tab == TAB_OSD) {
             adjust_osd_item(app, 1);
         } else if (app->tab == TAB_USB) {
@@ -991,6 +1306,8 @@ static void run_foreground_session(AppState *app) {
             app->dirty = 1;
         }
 
+        step_rgb_driver(app, 1);
+
         if (app->toast[0] && now >= app->toast_until) {
             app->toast[0] = '\0';
             app->dirty = 1;
@@ -1004,6 +1321,7 @@ static void run_foreground_session(AppState *app) {
             switch (app->tab) {
             case TAB_OVERVIEW: draw_tab_overview(ren, &fonts, app); break;
             case TAB_TUNING:   draw_tab_tuning(ren, &fonts, app);   break;
+            case TAB_LED:      draw_tab_led(ren, &fonts, app);      break;
             case TAB_OSD:      draw_tab_osd(ren, &fonts, app);      break;
             case TAB_USB:      draw_tab_usb(ren, &fonts, app);      break;
             default: break;
@@ -1043,7 +1361,7 @@ static void push_live_osd(AppState *app) {
                     app->osd_preset, app->osd_corner, app->osd_alpha, 2500);
 }
 
-#define OV_MENU_ROWS 12
+#define OV_MENU_ROWS 13
 
 static void build_overlay_menu_rows(const AppState *app, OsdMenuRow rows[OV_MENU_ROWS]) {
     memset(rows, 0, sizeof(OsdMenuRow) * OV_MENU_ROWS);
@@ -1083,25 +1401,42 @@ static void build_overlay_menu_rows(const AppState *app, OsdMenuRow rows[OV_MENU
     snprintf(rows[7].value, sizeof(rows[7].value), "%s", platform_thermal_mode_name(tm));
     rows[7].tone = (tm == THERMAL_STOCK) ? 0 : 3;
 
+    RgbLiveState rst;
+    platform_rgb_get_live_state(&rst);
     RgbTestMode rm = platform_rgb_get_mode();
     rows[8].label = "RGB 灯光";
-    snprintf(rows[8].value, sizeof(rows[8].value), "%s", platform_rgb_mode_name(rm));
-    rows[8].tone = (rm == RGB_MODE_OFF) ? 5 : ((rm == RGB_MODE_STOCK) ? 0 : 1);
+    if (rst.yielded_to_ext) {
+        snprintf(rows[8].value, sizeof(rows[8].value), "已礼让(%.14s)", rst.yielded_app);
+        rows[8].tone = 3;
+    } else if (rst.cutoff_active) {
+        snprintf(rows[8].value, sizeof(rows[8].value), "低电熄灭(<=%d%%)", platform_rgb_get_bat_cutoff());
+        rows[8].tone = 4;
+    } else {
+        snprintf(rows[8].value, sizeof(rows[8].value), "%s", platform_rgb_mode_name(rm));
+        rows[8].tone = (rm == RGB_MODE_OFF) ? 5
+                     : (platform_rgb_is_test_mode(rm) ? 2 : ((rm == RGB_MODE_STOCK) ? 0 : 1));
+    }
+
+    int cutoff = platform_rgb_get_bat_cutoff();
+    rows[9].label = "低电熄灭LED";
+    if (cutoff <= 0) snprintf(rows[9].value, sizeof(rows[9].value), "关");
+    else             snprintf(rows[9].value, sizeof(rows[9].value), "<= %d%%", cutoff);
+    rows[9].tone = (cutoff > 0) ? (rst.cutoff_active ? 4 : 3) : 5;
 
     ChgLedMode lm = pmic_get_chgled_mode();
-    rows[9].label = "电源键红绿灯";
-    snprintf(rows[9].value, sizeof(rows[9].value), "%s", pmic_chgled_mode_name(lm));
-    rows[9].tone = (lm == CHGLED_RED) ? 4 : ((lm == CHGLED_GREEN) ? 1 : ((lm == CHGLED_AUTO) ? 0 : 2));
+    rows[10].label = "电源键红绿灯";
+    snprintf(rows[10].value, sizeof(rows[10].value), "%s", pmic_chgled_mode_name(lm));
+    rows[10].tone = (lm == CHGLED_RED) ? 4 : ((lm == CHGLED_GREEN) ? 1 : ((lm == CHGLED_AUTO) ? 0 : 2));
 
     int boost_on = ((app->tel.reg_19 & 0x10u) && (app->tel.reg_13 & 0x01u)) ||
                    (app->tel.usbc0_vmid_en && app->tel.usbc0_drivevbus_en);
-    rows[10].label = "底部 OTG 5V";
-    snprintf(rows[10].value, sizeof(rows[10].value), "%s", boost_on ? "HOST 5V 开" : "Device 充电");
-    rows[10].tone = boost_on ? 1 : 3;
+    rows[11].label = "底部 OTG 5V";
+    snprintf(rows[11].value, sizeof(rows[11].value), "%s", boost_on ? "HOST 5V 开" : "Device 充电");
+    rows[11].tone = boost_on ? 1 : 3;
 
-    rows[11].label = "退出后台";
-    snprintf(rows[11].value, sizeof(rows[11].value), "按 A 复原并退出");
-    rows[11].tone = 4;
+    rows[12].label = "退出后台";
+    snprintf(rows[12].value, sizeof(rows[12].value), "按 A 复原并退出");
+    rows[12].tone = 4;
 }
 
 static void adjust_overlay_menu_row(AppState *app, int idx, int delta, int is_press_a) {
@@ -1156,16 +1491,23 @@ static void adjust_overlay_menu_row(AppState *app, int idx, int delta, int is_pr
     case 8: {
         int m = ((int)platform_rgb_get_mode() + delta + RGB_MODE_COUNT) % RGB_MODE_COUNT;
         platform_rgb_set_mode((RgbTestMode)m);
+        if (!platform_rgb_is_test_mode((RgbTestMode)m)) platform_rgb_config_save(NULL);
         break;
     }
     case 9: {
+        int next = cycle_cutoff_preset(platform_rgb_get_bat_cutoff(), delta);
+        platform_rgb_set_bat_cutoff(next);
+        platform_rgb_config_save(NULL);
+        break;
+    }
+    case 10: {
         int next = ((int)pmic_get_chgled_mode() + delta + CHGLED_COUNT) % CHGLED_COUNT;
         if (pmic_set_chgled((ChgLedMode)next) == 0) {
             pmic_read_reg(AXP2202_REG_CHGLED, &app->tel.reg_70);
         }
         break;
     }
-    case 10: {
+    case 11: {
         int cur_on = ((app->tel.reg_19 & 0x10u) && (app->tel.reg_13 & 0x01u)) ||
                      (app->tel.usbc0_vmid_en && app->tel.usbc0_drivevbus_en);
         int rc = pmic_set_usbc0_host_5v(!cur_on);
@@ -1175,7 +1517,7 @@ static void adjust_overlay_menu_row(AppState *app, int idx, int delta, int is_pr
         }
         break;
     }
-    case 11:
+    case 12:
         if (is_press_a) {
             app->running = 0;
         }
@@ -1230,6 +1572,15 @@ static void run_overlay_settings_menu(AppState *app) {
         }
 
         uint32_t now = platform_now_ms();
+        {
+            PowerTelemetry snap;
+            pmic_sampler_get_snapshot(&snap, NULL, NULL, NULL, NULL, NULL);
+            if (snap.seq != app->last_seq) {
+                app->tel = snap;
+                app->last_seq = snap.seq;
+            }
+        }
+        step_rgb_driver(app, 0);
         if (app->osd_enabled && (now - last_osd_ms) >= 1000u) {
             pmic_sampler_get_snapshot(&app->tel, app->hist_pwr, app->hist_vbat, app->hist_cpu,
                                       &app->hist_head, &app->hist_count);
@@ -1302,7 +1653,15 @@ static void run_background_daemon(AppState *app) {
         if (app->osd_enabled && (now - last_osd_ms) >= 1000u) {
             last_osd_ms = now;
             push_live_osd(app);
+        } else {
+            PowerTelemetry snap;
+            pmic_sampler_get_snapshot(&snap, NULL, NULL, NULL, NULL, NULL);
+            if (snap.seq != app->last_seq) {
+                app->tel = snap;
+                app->last_seq = snap.seq;
+            }
         }
+        step_rgb_driver(app, 0);
 
         char ctl[32];
         if (read_ctl_cmd(ctl, sizeof(ctl))) {
@@ -1349,6 +1708,10 @@ int main(int argc, char **argv) {
                               &app.hist_head, &app.hist_count);
     app.last_seq = app.tel.seq;
 
+    /* Load saved LED preferences (./led_config.ini) and apply immediately */
+    platform_rgb_config_load(NULL);
+    step_rgb_driver(&app, 1);
+
     while (app.running && !g_term_sig) {
         if (app.in_fg) {
             run_foreground_session(&app);
@@ -1360,8 +1723,8 @@ int main(int argc, char **argv) {
     osd_render_menu_hide();
     osd_render_hide();
     osd_render_shutdown();
-    pmic_shutdown();
     platform_shutdown();
+    pmic_shutdown();
     unlink(UI_FILE);
     unlink(CTL_FILE);
     unlink(PID_FILE);
